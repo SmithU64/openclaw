@@ -1,10 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   SUBAGENT_ENDED_REASON_COMPLETE,
   SUBAGENT_ENDED_REASON_ERROR,
 } from "./subagent-lifecycle-events.js";
-import { resolveSubagentTerminalResultFromRuns } from "./subagent-terminal-result.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
+
+const { loadSubagentRegistryFromDiskMock } = vi.hoisted(() => ({
+  loadSubagentRegistryFromDiskMock: vi.fn(() => new Map<string, SubagentRunRecord>()),
+}));
+
+vi.mock("./subagent-registry.store.js", () => ({
+  loadSubagentRegistryFromDisk: loadSubagentRegistryFromDiskMock,
+}));
+
+import { readSubagentTerminalResult } from "./subagent-terminal-result.js";
+import { resolveSubagentTerminalResultFromRuns } from "./subagent-terminal-result.js";
 
 function buildRunRecord(overrides: Partial<SubagentRunRecord> = {}): SubagentRunRecord {
   return {
@@ -20,6 +30,11 @@ function buildRunRecord(overrides: Partial<SubagentRunRecord> = {}): SubagentRun
 }
 
 describe("subagent terminal result error-only child runs", () => {
+  beforeEach(() => {
+    loadSubagentRegistryFromDiskMock.mockReset();
+    loadSubagentRegistryFromDiskMock.mockReturnValue(new Map<string, SubagentRunRecord>());
+  });
+
   it("returns an error phase for a single terminal provider failure with no answer text", () => {
     const run = buildRunRecord({
       runId: "run-error",
@@ -79,6 +94,19 @@ describe("subagent terminal result error-only child runs", () => {
       endedReason: SUBAGENT_ENDED_REASON_ERROR,
       error: "second failure",
     });
+  });
+
+  it("returns undefined when loading the persisted registry fails", () => {
+    loadSubagentRegistryFromDiskMock.mockImplementation(() => {
+      throw new Error("disk unreadable");
+    });
+
+    expect(
+      readSubagentTerminalResult({
+        runId: "run-error",
+        childSessionKey: "agent:main:subagent:worker",
+      }),
+    ).toBeUndefined();
   });
 
   it("treats a run that stopped before a final lifecycle result as terminated_without_final_event", () => {

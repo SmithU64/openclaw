@@ -126,6 +126,13 @@ function resolveSubagentTerminalOutcome(
       error: terminalResult.error,
     };
   }
+  if (terminalResult.phase === "terminated_without_final_event") {
+    const terminalStatus = terminalResult.outcome?.status;
+    if (terminalStatus === "timeout") {
+      return { status: "timeout" };
+    }
+    return { status: "unknown" };
+  }
   const terminalStatus = terminalResult.outcome?.status;
   if (
     terminalStatus === "ok" ||
@@ -143,6 +150,11 @@ function resolveSubagentTerminalOutcome(
 function buildSubagentTerminalFindings(terminalResult: SubagentTerminalResult): string {
   if (terminalResult.phase === "error") {
     return terminalResult.error;
+  }
+  if (terminalResult.phase === "terminated_without_final_event") {
+    return terminalResult.outcome?.status === "timeout"
+      ? "timed out without a final assistant reply"
+      : "terminated without a final assistant reply";
   }
   if (terminalResult.outcome?.status === "timeout") {
     return "timed out without a final assistant reply";
@@ -1137,11 +1149,12 @@ export async function runSubagentAnnounceFlow(params: {
         },
         timeoutMs: waitMs + 2000,
       });
-      const waitError = typeof wait?.error === "string" ? wait.error : undefined;
       if (wait?.status === "timeout") {
         outcome = { status: "timeout" };
       } else if (wait?.status === "error") {
-        outcome = { status: "error", error: waitError };
+        // Do not invent a structured failure from agent.wait alone; keep the
+        // fallback generic unless the accessor provides terminal details.
+        outcome = { status: "unknown" };
       } else if (wait?.status === "ok") {
         outcome = { status: "ok" };
       }

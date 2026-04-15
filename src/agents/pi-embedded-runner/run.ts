@@ -305,6 +305,8 @@ export async function runEmbeddedPiAgent(
 
       // Fail-fast admissibility gate for explicitly-pinned runs (issue #52 Phase I2).
       // Non-pinned runs rely on model-fallback.ts for admissibility filtering.
+      // Intentional laneConstraint omission here: lane checks are enforced downstream
+      // in runWithModelFallback, so this gate stays focused on the pinned-run path.
       const isPinnedRun = params.authProfileIdSource === "user";
       if (isPinnedRun) {
         const admissibility = await resolveModelCandidateAdmissibility({

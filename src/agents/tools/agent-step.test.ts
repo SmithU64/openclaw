@@ -1,12 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { callGatewayMock, readSubagentTerminalResultMock } = vi.hoisted(() => ({
+const { callGatewayMock, readSubagentTerminalResultMock, logWarnMock } = vi.hoisted(() => ({
   callGatewayMock: vi.fn(),
   readSubagentTerminalResultMock: vi.fn(),
+  logWarnMock: vi.fn(),
 }));
 
 vi.mock("../../gateway/call.js", () => ({
   callGateway: (opts: unknown) => callGatewayMock(opts),
+}));
+
+vi.mock("../../logger.js", () => ({
+  logWarn: (message: string) => logWarnMock(message),
 }));
 
 vi.mock("../subagent-terminal-result.js", () => ({
@@ -19,6 +24,7 @@ describe("readLatestAssistantReply", () => {
   beforeEach(() => {
     callGatewayMock.mockClear();
     readSubagentTerminalResultMock.mockReset();
+    logWarnMock.mockReset();
   });
 
   it("returns the most recent assistant message when compaction markers trail history", async () => {
@@ -128,6 +134,41 @@ describe("runAgentStep", () => {
     expect(result).toBe("Subagent terminated without a final event.");
     expect(readSubagentTerminalResultMock).toHaveBeenCalledWith({
       runId: "run-timeout",
+      childSessionKey: "agent:main:child",
+    });
+  });
+
+  it("uses childSessionKey-only lookup when the gateway omits runId", async () => {
+    callGatewayMock.mockImplementation(async (opts: { method: string }) => {
+      if (opts.method === "agent") {
+        return {};
+      }
+      if (opts.method === "agent.wait") {
+        return { status: "timeout" };
+      }
+      if (opts.method === "chat.history") {
+        return { messages: [] };
+      }
+      return undefined;
+    });
+    readSubagentTerminalResultMock.mockReturnValue({
+      phase: "terminated_without_final_event",
+      runId: "run-fallback",
+      childSessionKey: "agent:main:child",
+    });
+
+    const result = await runAgentStep({
+      sessionKey: "agent:main:child",
+      message: "do the thing",
+      extraSystemPrompt: "be helpful",
+      timeoutMs: 5_000,
+    });
+
+    expect(result).toBe("Subagent terminated without a final event.");
+    expect(logWarnMock).toHaveBeenCalledWith(
+      "agent-step: gateway response omitted runId; using childSessionKey lookup for terminal result",
+    );
+    expect(readSubagentTerminalResultMock).toHaveBeenCalledWith({
       childSessionKey: "agent:main:child",
     });
   });

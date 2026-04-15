@@ -226,14 +226,14 @@ describe("subagent announce formatting", () => {
     expect(msg).toContain("[System Message]");
     expect(msg).toContain("[sessionId: child-session-123]");
     expect(msg).toContain("subagent task");
-    expect(msg).toContain("failed");
-    expect(msg).toContain("boom");
+    expect(msg).toContain("finished with unknown status");
     expect(msg).toContain("Result:");
     expect(msg).toContain("raw subagent reply");
     expect(msg).toContain("Stats:");
     expect(msg).toContain("A completed subagent task is ready for user delivery.");
     expect(msg).toContain("Convert the result above into your normal assistant voice");
     expect(msg).toContain("Keep this internal context private");
+    expect(msg).not.toContain("failed: unknown error");
   });
 
   it("includes success status when outcome is ok", async () => {
@@ -357,7 +357,7 @@ describe("subagent announce formatting", () => {
     expect(msg).not.toContain("assistant final summary");
   });
 
-  it("uses terminal result as the single source of truth when no reply text exists", async () => {
+  it("error-only run announces an error, not '(no output)'", async () => {
     readLatestAssistantReplyMock.mockResolvedValue("");
     readSubagentTerminalResultMock.mockReturnValue({
       phase: "error",
@@ -386,7 +386,54 @@ describe("subagent announce formatting", () => {
     expect(msg).not.toContain("(no output)");
   });
 
-  it("renders (no output) only when reply text and terminal result are both absent", async () => {
+  it("crash/terminated-without-final-event path renders a terminated message, not '(no output)'", async () => {
+    readLatestAssistantReplyMock.mockResolvedValue("");
+    readSubagentTerminalResultMock.mockReturnValue({
+      phase: "terminated_without_final_event",
+      runId: "run-terminated",
+      childSessionKey: "agent:main:subagent:worker",
+      outcome: { status: "unknown" },
+    });
+
+    await runSubagentAnnounceFlow({
+      childSessionKey: "agent:main:subagent:worker",
+      childRunId: "run-terminated",
+      requesterSessionKey: "agent:main:main",
+      requesterDisplayKey: "main",
+      ...defaultOutcomeAnnounce,
+      waitForCompletion: false,
+    });
+
+    const call = agentSpy.mock.calls[0]?.[0] as { params?: { message?: string } };
+    const msg = call?.params?.message as string;
+    expect(msg).toContain("terminated without a final assistant reply");
+    expect(msg).not.toContain("failed: unknown error");
+    expect(msg).not.toContain("(no output)");
+  });
+
+  it("keeps accessor-missing wait errors generic instead of synthesizing a failure", async () => {
+    readLatestAssistantReplyMock.mockResolvedValue("");
+    readSubagentTerminalResultMock.mockReturnValue(undefined);
+
+    await runSubagentAnnounceFlow({
+      childSessionKey: "agent:main:subagent:worker",
+      childRunId: "run-wait-error",
+      requesterSessionKey: "agent:main:main",
+      requesterDisplayKey: "main",
+      task: "do thing",
+      timeoutMs: 1000,
+      cleanup: "keep",
+    });
+
+    const call = agentSpy.mock.calls[0]?.[0] as { params?: { message?: string } };
+    const msg = call?.params?.message as string;
+    expect(msg).toContain("finished with unknown status");
+    expect(msg).toContain("(no output)");
+    expect(msg).not.toContain("failed: boom");
+    expect(msg).not.toContain("failed: unknown error");
+  });
+
+  it("genuine silent run still renders '(no output)'", async () => {
     readLatestAssistantReplyMock.mockResolvedValue("");
     readSubagentTerminalResultMock.mockReturnValue(undefined);
 
@@ -402,6 +449,7 @@ describe("subagent announce formatting", () => {
     const call = agentSpy.mock.calls[0]?.[0] as { params?: { message?: string } };
     const msg = call?.params?.message as string;
     expect(msg).toContain("(no output)");
+    expect(msg).not.toContain("terminated without a final assistant reply");
   });
 
   it("keeps full findings and includes compact stats", async () => {

@@ -124,5 +124,9 @@ export function resolveSubagentTerminalResultFromRuns(
 export function readSubagentTerminalResult(
   lookup: SubagentTerminalResultLookup,
 ): SubagentTerminalResult | undefined {
-  return resolveSubagentTerminalResultFromRuns(loadSubagentRegistryFromDisk(), lookup);
+  try {
+    return resolveSubagentTerminalResultFromRuns(loadSubagentRegistryFromDisk(), lookup);
+  } catch {
+    return undefined;
+  }
 }

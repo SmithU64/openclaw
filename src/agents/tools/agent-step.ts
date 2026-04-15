@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { callGateway } from "../../gateway/call.js";
+import { logWarn } from "../../logger.js";
 import { INTERNAL_MESSAGE_CHANNEL } from "../../utils/message-channel.js";
 import { AGENT_LANE_NESTED } from "../lanes.js";
 import { readSubagentTerminalResult } from "../subagent-terminal-result.js";
@@ -82,10 +83,14 @@ export async function runAgentStep(params: {
     }
   }
 
-  const terminalResult = readSubagentTerminalResult({
-    runId: resolvedRunId,
-    childSessionKey: params.sessionKey,
-  });
+  let terminalLookup: { runId?: string; childSessionKey: string };
+  if (stepRunId) {
+    terminalLookup = { runId: resolvedRunId, childSessionKey: params.sessionKey };
+  } else {
+    logWarn("agent-step: gateway response omitted runId; using childSessionKey lookup for terminal result");
+    terminalLookup = { childSessionKey: params.sessionKey };
+  }
+  const terminalResult = readSubagentTerminalResult(terminalLookup);
   if (!terminalResult) {
     return undefined;
   }
