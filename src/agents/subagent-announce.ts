@@ -35,6 +35,10 @@ import {
 import { type AnnounceQueueItem, enqueueAnnounce } from "./subagent-announce-queue.js";
 import { getSubagentDepthFromSessionStore } from "./subagent-depth.js";
 import type { SpawnSubagentMode } from "./subagent-spawn.js";
+import {
+  readSubagentTerminalResult,
+  type SubagentTerminalResult,
+} from "./subagent-terminal-result.js";
 import { readLatestAssistantReply } from "./tools/agent-step.js";
 import { sanitizeTextContent, extractAssistantText } from "./tools/sessions-helpers.js";
 
@@ -55,6 +59,12 @@ type SubagentAnnounceDeliveryResult = {
   delivered: boolean;
   path: SubagentDeliveryPath;
   error?: string;
+};
+
+type ResolvedSubagentAnnounceDisplay = {
+  statusLabel: string;
+  findings: string;
+  outcome: SubagentRunOutcome;
 };
 
 function resolveSubagentAnnounceTimeoutMs(cfg: ReturnType<typeof loadConfig>): number {
@@ -92,6 +102,81 @@ function buildCompletionDeliveryMessage(params: {
     return header;
   }
   return `${header}\n\n${findingsText}`;
+}
+
+function buildSubagentStatusLabel(outcome: SubagentRunOutcome | undefined): string {
+  if (outcome?.status === "ok") {
+    return "completed successfully";
+  }
+  if (outcome?.status === "timeout") {
+    return "timed out";
+  }
+  if (outcome?.status === "error") {
+    return `failed: ${outcome.error || "unknown error"}`;
+  }
+  return "finished with unknown status";
+}
+
+function resolveSubagentTerminalOutcome(
+  terminalResult: SubagentTerminalResult,
+): SubagentRunOutcome {
+  if (terminalResult.phase === "error") {
+    return {
+      status: "error",
+      error: terminalResult.error,
+    };
+  }
+  const terminalStatus = terminalResult.outcome?.status;
+  if (
+    terminalStatus === "ok" ||
+    terminalStatus === "error" ||
+    terminalStatus === "timeout" ||
+    terminalStatus === "unknown"
+  ) {
+    return terminalStatus === "error"
+      ? { status: "error", error: terminalResult.outcome?.error }
+      : { status: terminalStatus };
+  }
+  return { status: "unknown" };
+}
+
+function buildSubagentTerminalFindings(terminalResult: SubagentTerminalResult): string {
+  if (terminalResult.phase === "error") {
+    return terminalResult.error;
+  }
+  if (terminalResult.outcome?.status === "timeout") {
+    return "timed out without a final assistant reply";
+  }
+  return "terminated without a final assistant reply";
+}
+
+function resolveSubagentAnnounceDisplay(params: {
+  reply?: string;
+  outcome?: SubagentRunOutcome;
+  terminalResult?: SubagentTerminalResult;
+}): ResolvedSubagentAnnounceDisplay {
+  const replyText = params.reply?.trim();
+  const baseOutcome = params.outcome ?? { status: "unknown" as const };
+  if (params.terminalResult) {
+    const terminalOutcome = resolveSubagentTerminalOutcome(params.terminalResult);
+    return {
+      statusLabel: buildSubagentStatusLabel(terminalOutcome),
+      findings: buildSubagentTerminalFindings(params.terminalResult),
+      outcome: terminalOutcome,
+    };
+  }
+  if (replyText) {
+    return {
+      statusLabel: buildSubagentStatusLabel(baseOutcome),
+      findings: replyText,
+      outcome: baseOutcome,
+    };
+  }
+  return {
+    statusLabel: buildSubagentStatusLabel(baseOutcome),
+    findings: "(no output)",
+    outcome: baseOutcome,
+  };
 }
 
 function summarizeDeliveryError(error: unknown): string {
@@ -1125,22 +1210,22 @@ export async function runSubagentAnnounceFlow(params: {
       });
     }
 
-    // Build status label
-    const statusLabel =
-      outcome.status === "ok"
-        ? "completed successfully"
-        : outcome.status === "timeout"
-          ? "timed out"
-          : outcome.status === "error"
-            ? `failed: ${outcome.error || "unknown error"}`
-            : "finished with unknown status";
-
     // Build instructional message for main agent
     const announceType = params.announceType ?? "subagent task";
     const taskLabel = params.label || params.task || "task";
     const subagentName = resolveAgentIdFromSessionKey(params.childSessionKey);
     const announceSessionId = childSessionId || "unknown";
-    const findings = reply || "(no output)";
+    const display = resolveSubagentAnnounceDisplay({
+      reply,
+      outcome,
+      terminalResult: readSubagentTerminalResult({
+        runId: params.childRunId,
+        childSessionKey: params.childSessionKey,
+      }),
+    });
+    const statusLabel = display.statusLabel;
+    const findings = display.findings;
+    outcome = display.outcome;
     let completionMessage = "";
     let triggerMessage = "";
 

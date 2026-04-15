@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { callGateway } from "../../gateway/call.js";
 import { INTERNAL_MESSAGE_CHANNEL } from "../../utils/message-channel.js";
 import { AGENT_LANE_NESTED } from "../lanes.js";
+import { readSubagentTerminalResult } from "../subagent-terminal-result.js";
 import { extractAssistantText, stripToolMessages } from "./sessions-helpers.js";
 
 export async function readLatestAssistantReply(params: {
@@ -73,8 +74,25 @@ export async function runAgentStep(params: {
     },
     timeoutMs: stepWaitMs + 2000,
   });
-  if (wait?.status !== "ok") {
+
+  if (wait?.status === "ok") {
+    const assistantReply = await readLatestAssistantReply({ sessionKey: params.sessionKey });
+    if (assistantReply) {
+      return assistantReply;
+    }
+  }
+
+  const terminalResult = readSubagentTerminalResult({
+    runId: resolvedRunId,
+    childSessionKey: params.sessionKey,
+  });
+  if (!terminalResult) {
     return undefined;
   }
-  return await readLatestAssistantReply({ sessionKey: params.sessionKey });
+
+  if (terminalResult.phase === "error") {
+    return `Subagent failed: ${terminalResult.error}`;
+  }
+
+  return "Subagent terminated without a final event.";
 }

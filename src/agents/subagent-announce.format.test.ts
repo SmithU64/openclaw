@@ -25,6 +25,7 @@ const sessionsDeleteSpy = vi.fn((_req: AgentCallRequest) => undefined);
 const readLatestAssistantReplyMock = vi.fn(
   async (_sessionKey?: string): Promise<string | undefined> => "raw subagent reply",
 );
+const readSubagentTerminalResultMock = vi.fn(() => undefined);
 const embeddedRunMock = {
   isEmbeddedPiRunActive: vi.fn(() => false),
   isEmbeddedPiRunStreaming: vi.fn(() => false),
@@ -116,6 +117,10 @@ vi.mock("./tools/agent-step.js", () => ({
   readLatestAssistantReply: readLatestAssistantReplyMock,
 }));
 
+vi.mock("./subagent-terminal-result.js", () => ({
+  readSubagentTerminalResult: readSubagentTerminalResultMock,
+}));
+
 vi.mock("../config/sessions.js", () => ({
   loadSessionStore: vi.fn(() => loadSessionStoreFixture()),
   resolveAgentIdFromSessionKey: () => "main",
@@ -178,6 +183,7 @@ describe("subagent announce formatting", () => {
     hookRunnerMock.runSubagentDeliveryTarget.mockClear();
     subagentDeliveryTargetHookMock.mockReset().mockResolvedValue(undefined);
     readLatestAssistantReplyMock.mockClear().mockResolvedValue("raw subagent reply");
+    readSubagentTerminalResultMock.mockReset().mockReturnValue(undefined);
     chatHistoryMock.mockReset().mockResolvedValue({ messages: [] });
     sessionStore = {};
     sessionBindingServiceTesting.resetSessionBindingAdaptersForTests();
@@ -322,6 +328,80 @@ describe("subagent announce formatting", () => {
     const call = agentSpy.mock.calls[0]?.[0] as { params?: { message?: string } };
     const msg = call?.params?.message as string;
     expect(msg).toContain("assistant final line");
+  });
+
+  it("uses terminal result as the single source of truth when both terminal result and reply text exist", async () => {
+    readLatestAssistantReplyMock.mockResolvedValue("assistant final summary");
+    readSubagentTerminalResultMock.mockReturnValue({
+      phase: "error",
+      runId: "run-reply-precedence",
+      childSessionKey: "agent:main:subagent:worker",
+      error: "terminal crash details",
+      outcome: { status: "error", error: "terminal crash details" },
+    });
+
+    await runSubagentAnnounceFlow({
+      childSessionKey: "agent:main:subagent:worker",
+      childRunId: "run-reply-precedence",
+      requesterSessionKey: "agent:main:main",
+      requesterDisplayKey: "main",
+      ...defaultOutcomeAnnounce,
+      waitForCompletion: false,
+    });
+
+    const call = agentSpy.mock.calls[0]?.[0] as { params?: { message?: string } };
+    const msg = call?.params?.message as string;
+    expect(msg).toContain("failed: terminal crash details");
+    expect(msg).toContain("terminal crash details");
+    expect(msg).not.toContain("completed successfully");
+    expect(msg).not.toContain("assistant final summary");
+  });
+
+  it("uses terminal result as the single source of truth when no reply text exists", async () => {
+    readLatestAssistantReplyMock.mockResolvedValue("");
+    readSubagentTerminalResultMock.mockReturnValue({
+      phase: "error",
+      runId: "run-terminal-only",
+      childSessionKey: "agent:main:subagent:worker",
+      error: "terminal crash details",
+      outcome: { status: "error" },
+    });
+
+    await runSubagentAnnounceFlow({
+      childSessionKey: "agent:main:subagent:worker",
+      childRunId: "run-terminal-only",
+      requesterSessionKey: "agent:main:main",
+      requesterDisplayKey: "main",
+      ...defaultOutcomeAnnounce,
+      outcome: { status: "error" },
+      waitForCompletion: false,
+    });
+
+    const call = agentSpy.mock.calls[0]?.[0] as { params?: { message?: string } };
+    const msg = call?.params?.message as string;
+    expect(msg).toContain("failed: terminal crash details");
+    expect(msg).toContain("Result:");
+    expect(msg).toContain("terminal crash details");
+    expect(msg).not.toContain("failed: unknown error");
+    expect(msg).not.toContain("(no output)");
+  });
+
+  it("renders (no output) only when reply text and terminal result are both absent", async () => {
+    readLatestAssistantReplyMock.mockResolvedValue("");
+    readSubagentTerminalResultMock.mockReturnValue(undefined);
+
+    await runSubagentAnnounceFlow({
+      childSessionKey: "agent:main:subagent:worker",
+      childRunId: "run-truly-silent",
+      requesterSessionKey: "agent:main:main",
+      requesterDisplayKey: "main",
+      ...defaultOutcomeAnnounce,
+      waitForCompletion: false,
+    });
+
+    const call = agentSpy.mock.calls[0]?.[0] as { params?: { message?: string } };
+    const msg = call?.params?.message as string;
+    expect(msg).toContain("(no output)");
   });
 
   it("keeps full findings and includes compact stats", async () => {
