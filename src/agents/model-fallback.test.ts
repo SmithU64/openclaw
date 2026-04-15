@@ -2,14 +2,44 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
 import type { AuthProfileStore } from "./auth-profiles.js";
 import { saveAuthProfileStore } from "./auth-profiles.js";
 import { AUTH_STORE_VERSION } from "./auth-profiles/constants.js";
 import { isAnthropicBillingError } from "./live-auth-keys.js";
+import {
+  resolveModelCandidateAdmissibility,
+  type ModelCandidateAdmissibilityResult,
+} from "./model-admissibility.js";
 import { runWithModelFallback } from "./model-fallback.js";
 import { makeModelFallbackCfg } from "./test-helpers/model-fallback-config-fixture.js";
+
+vi.mock("./model-admissibility.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./model-admissibility.js")>();
+  return {
+    ...actual,
+    resolveModelCandidateAdmissibility: vi.fn(),
+  };
+});
+
+const mockedAdmissibility = vi.mocked(resolveModelCandidateAdmissibility);
+
+function admissibleResult(provider: string, model: string): ModelCandidateAdmissibilityResult {
+  return {
+    candidate: { provider, model },
+    admissible: true,
+    reasons: [],
+    auth: {},
+  };
+}
+
+beforeEach(() => {
+  mockedAdmissibility.mockReset();
+  mockedAdmissibility.mockImplementation(async ({ candidate }) =>
+    admissibleResult(candidate.provider, candidate.model),
+  );
+});
 
 const makeCfg = makeModelFallbackCfg;
 
@@ -649,6 +679,129 @@ describe("runWithModelFallback", () => {
     expect(run).toHaveBeenCalledTimes(2);
     expect(result.provider).toBe("openai");
     expect(result.model).toBe("gpt-4.1-mini");
+  });
+
+  describe("admissibility integration", () => {
+    it("skips a candidate when admissibility returns inadmissible (provider_account_mismatch)", async () => {
+      const cfg = makeCfg();
+      mockedAdmissibility.mockImplementation(async ({ candidate }) => {
+        if (candidate.provider === "openai" && candidate.model === "gpt-4.1-mini") {
+          return {
+            candidate: { provider: candidate.provider, model: candidate.model },
+            admissible: false,
+            reasons: [
+              {
+                code: "provider_account_mismatch",
+                message:
+                  "Candidate openai/gpt-4.1-mini is not admissible: authenticated with OpenAI Codex OAuth",
+              },
+            ],
+            auth: {},
+          };
+        }
+        return admissibleResult(candidate.provider, candidate.model);
+      });
+      const run = vi.fn().mockResolvedValue("ok");
+
+      const result = await runWithModelFallback({
+        cfg,
+        provider: "openai",
+        model: "gpt-4.1-mini",
+        run,
+      });
+
+      expect(result.result).toBe("ok");
+      // primary candidate was skipped; fallback (anthropic/claude-haiku-3-5) ran
+      expect(run.mock.calls.some(([p, m]) => p === "openai" && m === "gpt-4.1-mini")).toBe(false);
+      const skipped = result.attempts.find(
+        (a) => a.provider === "openai" && a.model === "gpt-4.1-mini",
+      );
+      expect(skipped).toBeDefined();
+      expect(skipped?.reason).toBe("auth");
+      expect(skipped?.error).toContain("not admissible");
+    });
+
+    it("still returns success when only the fallback is inadmissible but the primary succeeds", async () => {
+      const cfg = makeCfg();
+      mockedAdmissibility.mockImplementation(async ({ candidate }) => {
+        if (candidate.provider === "anthropic") {
+          return {
+            candidate: { provider: candidate.provider, model: candidate.model },
+            admissible: false,
+            reasons: [
+              {
+                code: "task_lane_provider_pinned",
+                message: "lane pinned to openai",
+              },
+            ],
+            auth: {},
+          };
+        }
+        return admissibleResult(candidate.provider, candidate.model);
+      });
+      const run = vi.fn().mockResolvedValueOnce("primary-ok");
+
+      const result = await runWithModelFallback({
+        cfg,
+        provider: "openai",
+        model: "gpt-4.1-mini",
+        run,
+      });
+
+      expect(result.result).toBe("primary-ok");
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run).toHaveBeenCalledWith("openai", "gpt-4.1-mini");
+    });
+
+    it("surfaces inadmissibility reasons in the error summary when all candidates are inadmissible", async () => {
+      const cfg = makeCfg();
+      mockedAdmissibility.mockImplementation(async ({ candidate }) => ({
+        candidate: { provider: candidate.provider, model: candidate.model },
+        admissible: false,
+        reasons: [
+          {
+            code: "provider_auth_unavailable",
+            message: `No auth available for ${candidate.provider}/${candidate.model}`,
+          },
+        ],
+        auth: {},
+      }));
+      const run = vi.fn();
+
+      await expect(
+        runWithModelFallback({
+          cfg,
+          provider: "openai",
+          model: "gpt-4.1-mini",
+          run,
+        }),
+      ).rejects.toThrow(/No auth available for/);
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it("passes authProfileId, authProfileIdSource, and laneConstraint through to the helper", async () => {
+      const cfg = makeCfg();
+      const run = vi.fn().mockResolvedValueOnce("ok");
+
+      await runWithModelFallback({
+        cfg,
+        provider: "openai",
+        model: "gpt-4.1-mini",
+        authProfileId: "openai:primary",
+        authProfileIdSource: "user",
+        laneConstraint: { lane: "planning", pinnedProvider: "openai" },
+        run,
+      });
+
+      expect(mockedAdmissibility).toHaveBeenCalled();
+      const firstCall = mockedAdmissibility.mock.calls[0]?.[0];
+      expect(firstCall?.authProfileId).toBe("openai:primary");
+      expect(firstCall?.authProfileIdSource).toBe("user");
+      expect(firstCall?.laneConstraint).toEqual({
+        lane: "planning",
+        pinnedProvider: "openai",
+      });
+    });
   });
 });
 

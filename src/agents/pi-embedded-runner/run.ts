@@ -29,6 +29,7 @@ import {
   resolveAuthProfileOrder,
   type ResolvedProviderAuth,
 } from "../model-auth.js";
+import { resolveModelCandidateAdmissibility } from "../model-admissibility.js";
 import { normalizeProviderId } from "../model-selection.js";
 import { ensureOpenClawModelsJson } from "../models-config.js";
 import {
@@ -300,6 +301,36 @@ export async function runEmbeddedPiAgent(
           provider,
           model: modelId,
         });
+      }
+
+      // Fail-fast admissibility gate for explicitly-pinned runs (issue #52 Phase I2).
+      // Non-pinned runs rely on model-fallback.ts for admissibility filtering.
+      const isPinnedRun = params.authProfileIdSource === "user";
+      if (isPinnedRun) {
+        const admissibility = await resolveModelCandidateAdmissibility({
+          candidate: { provider, model: modelId },
+          cfg: params.config,
+          agentDir,
+          authProfileId: params.authProfileId,
+          authProfileIdSource: params.authProfileIdSource,
+        });
+        if (!admissibility.admissible) {
+          const firstReason = admissibility.reasons[0];
+          const reasonCode = firstReason?.code;
+          const failoverReason: FailoverReason =
+            reasonCode === "task_lane_provider_pinned" || reasonCode === "task_lane_model_pinned"
+              ? "unknown"
+              : "auth";
+          throw new FailoverError(
+            firstReason?.message ??
+              `Candidate ${admissibility.candidate.provider}/${admissibility.candidate.model} is not admissible.`,
+            {
+              reason: failoverReason,
+              provider: admissibility.candidate.provider,
+              model: admissibility.candidate.model,
+            },
+          );
+        }
       }
 
       const ctxInfo = resolveContextWindowInfo({

@@ -18,6 +18,11 @@ import {
   isTimeoutError,
 } from "./failover-error.js";
 import {
+  resolveModelCandidateAdmissibility,
+  type ModelCandidateAdmissibilityReason,
+  type ModelCandidateLaneConstraint,
+} from "./model-admissibility.js";
+import {
   buildConfiguredAllowlistKeys,
   buildModelAliasIndex,
   modelKey,
@@ -284,6 +289,9 @@ export async function runWithModelFallback<T>(params: {
   agentDir?: string;
   /** Optional explicit fallbacks list; when provided (even empty), replaces agents.defaults.model.fallbacks. */
   fallbacksOverride?: string[];
+  authProfileId?: string;
+  authProfileIdSource?: "auto" | "user";
+  laneConstraint?: ModelCandidateLaneConstraint;
   run: (provider: string, model: string) => Promise<T>;
   onError?: ModelFallbackErrorHandler;
 }): Promise<ModelFallbackRunResult<T>> {
@@ -303,6 +311,39 @@ export async function runWithModelFallback<T>(params: {
 
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i];
+    // Admissibility check (issue #52 Phase I2): verify candidate is allowed
+    // under lane constraints, auth-profile locks, and account mapping BEFORE
+    // consuming cooldown/probe budget on a run that cannot succeed.
+    const admissibility = await resolveModelCandidateAdmissibility({
+      candidate: { provider: candidate.provider, model: candidate.model },
+      cfg: params.cfg,
+      agentDir: params.agentDir,
+      store: authStore ?? undefined,
+      authProfileId: params.authProfileId,
+      authProfileIdSource: params.authProfileIdSource,
+      laneConstraint: params.laneConstraint,
+    });
+    if (!admissibility.admissible) {
+      const firstReason: ModelCandidateAdmissibilityReason | undefined =
+        admissibility.reasons[0];
+      const reasonCode = firstReason?.code;
+      const failoverReason: FailoverReason =
+        reasonCode === "provider_account_mismatch" ||
+        reasonCode === "provider_auth_unavailable" ||
+        reasonCode === "locked_profile_missing" ||
+        reasonCode === "locked_profile_provider_mismatch"
+          ? "auth"
+          : "unknown";
+      attempts.push({
+        provider: candidate.provider,
+        model: candidate.model,
+        error:
+          firstReason?.message ??
+          `Candidate ${candidate.provider}/${candidate.model} is not admissible`,
+        reason: failoverReason,
+      });
+      continue;
+    }
     if (authStore) {
       const profileIds = resolveAuthProfileOrder({
         cfg: params.cfg,

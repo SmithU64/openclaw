@@ -19,6 +19,13 @@ vi.mock("./pi-embedded-runner/compact.js", () => ({
   }),
 }));
 
+const resolveModelCandidateAdmissibilityMock = vi.fn();
+
+vi.mock("./model-admissibility.js", () => ({
+  resolveModelCandidateAdmissibility: (params: unknown) =>
+    resolveModelCandidateAdmissibilityMock(params),
+}));
+
 vi.mock("./models-config.js", async (importOriginal) => {
   const mod = await importOriginal<typeof import("./models-config.js")>();
   return {
@@ -36,6 +43,15 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.useRealTimers();
   runEmbeddedAttemptMock.mockClear();
+  resolveModelCandidateAdmissibilityMock.mockReset();
+  resolveModelCandidateAdmissibilityMock.mockImplementation(async (params: {
+    candidate: { provider: string; model: string };
+  }) => ({
+    candidate: { provider: params.candidate.provider, model: params.candidate.model },
+    admissible: true,
+    reasons: [],
+    auth: {},
+  }));
 });
 
 const baseUsage = {
@@ -669,6 +685,106 @@ describe("runEmbeddedPiAgent auth profile rotation", () => {
       expect(typeof usageStats["openai:p1"]?.lastUsed).toBe("number");
       expect(typeof usageStats["openai:p3"]?.lastUsed).toBe("number");
       expect(usageStats["openai:p2"]?.cooldownUntil).toBe(now + 60 * 60 * 1000);
+    });
+  });
+
+  it("pinned run with admissible candidate proceeds normally", async () => {
+    await withAgentWorkspace(async ({ agentDir, workspaceDir }) => {
+      await writeAuthStore(agentDir);
+      mockSingleSuccessfulAttempt();
+
+      await runEmbeddedPiAgent({
+        sessionId: "session:test",
+        sessionKey: "agent:test:admissibility-ok",
+        sessionFile: path.join(workspaceDir, "session.jsonl"),
+        workspaceDir,
+        agentDir,
+        config: makeConfig(),
+        prompt: "hello",
+        provider: "openai",
+        model: "mock-1",
+        authProfileId: "openai:p1",
+        authProfileIdSource: "user",
+        timeoutMs: 5_000,
+        runId: "run:admissibility-ok",
+      });
+
+      expect(resolveModelCandidateAdmissibilityMock).toHaveBeenCalledTimes(1);
+      expect(runEmbeddedAttemptMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("pinned run with inadmissible candidate fails fast before attempt loop", async () => {
+    await withAgentWorkspace(async ({ agentDir, workspaceDir }) => {
+      await writeAuthStore(agentDir);
+
+      resolveModelCandidateAdmissibilityMock.mockImplementationOnce(async (params: {
+        candidate: { provider: string; model: string };
+      }) => ({
+        candidate: { provider: params.candidate.provider, model: params.candidate.model },
+        admissible: false,
+        reasons: [
+          {
+            code: "provider_account_mismatch",
+            message:
+              "Candidate openai/mock-1 is not admissible: account authenticated with openai codex oauth",
+          },
+        ],
+        auth: {},
+      }));
+
+      await expect(
+        runEmbeddedPiAgent({
+          sessionId: "session:test",
+          sessionKey: "agent:test:admissibility-fail",
+          sessionFile: path.join(workspaceDir, "session.jsonl"),
+          workspaceDir,
+          agentDir,
+          config: makeConfig(),
+          prompt: "hello",
+          provider: "openai",
+          model: "mock-1",
+          authProfileId: "openai:p1",
+          authProfileIdSource: "user",
+          timeoutMs: 5_000,
+          runId: "run:admissibility-fail",
+        }),
+      ).rejects.toMatchObject({
+        name: "FailoverError",
+        reason: "auth",
+        provider: "openai",
+        model: "mock-1",
+        message: expect.stringContaining("codex oauth"),
+      });
+
+      expect(resolveModelCandidateAdmissibilityMock).toHaveBeenCalledTimes(1);
+      expect(runEmbeddedAttemptMock).not.toHaveBeenCalled();
+    });
+  });
+
+  it("non-pinned run skips admissibility gate", async () => {
+    await withAgentWorkspace(async ({ agentDir, workspaceDir }) => {
+      await writeAuthStore(agentDir);
+      mockSingleSuccessfulAttempt();
+
+      await runEmbeddedPiAgent({
+        sessionId: "session:test",
+        sessionKey: "agent:test:admissibility-auto",
+        sessionFile: path.join(workspaceDir, "session.jsonl"),
+        workspaceDir,
+        agentDir,
+        config: makeConfig(),
+        prompt: "hello",
+        provider: "openai",
+        model: "mock-1",
+        authProfileId: "openai:p1",
+        authProfileIdSource: "auto",
+        timeoutMs: 5_000,
+        runId: "run:admissibility-auto",
+      });
+
+      expect(resolveModelCandidateAdmissibilityMock).not.toHaveBeenCalled();
+      expect(runEmbeddedAttemptMock).toHaveBeenCalledTimes(1);
     });
   });
 });
